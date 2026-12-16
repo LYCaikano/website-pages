@@ -391,7 +391,7 @@ def cleanup_unused_avatars(root, previous_members, new_members, manual_raw):
     return removed
 
 
-def sync(root=ROOT, *, allow_stale=False, force=False, fetcher=http_get):
+def sync(root=ROOT, *, allow_stale=False, force=False, fetcher=http_get, now=None):
     previous = load_previous_snapshot(root)
     previous_members = previous.get('members', []) if previous else []
     manual_raw = load_curated_members(root)
@@ -415,34 +415,35 @@ def sync(root=ROOT, *, allow_stale=False, force=False, fetcher=http_get):
         download_avatars=not stale,
     )
 
-    now = datetime.now(ZoneInfo('Asia/Shanghai'))
-    sync_iso = now.isoformat(timespec='seconds')
-    sync_date = now.strftime('%Y-%m-%d')
+    current_time = now if now is not None else datetime.now(ZoneInfo('Asia/Shanghai'))
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=ZoneInfo('Asia/Shanghai'))
+    sync_iso = current_time.isoformat(timespec='seconds')
+    sync_date = current_time.strftime('%Y-%m-%d')
 
     index_path = root / 'index.html'
     index_text = index_path.read_text(encoding='utf-8')
-    prev_sync_date = (
-        str(previous.get('syncedAt', ''))[:10]
-        if previous and len(str(previous.get('syncedAt', ''))) >= 10
-        else sync_date
-    )
-    rendered_same_date = update_index_html(index_text, members, prev_sync_date)
-    members_changed = members != previous_members
-    html_changed = rendered_same_date != index_text
+    prev_iso = str(previous.get('syncedAt', '')) if previous else ''
+    effective_iso = prev_iso if (stale and prev_iso) else sync_iso
+    effective_date = effective_iso[:10] if len(effective_iso) >= 10 else sync_date
 
-    if not (members_changed or avatars_changed or html_changed or force):
+    updated_html = update_index_html(index_text, members, effective_date)
+    members_changed = members != previous_members
+    html_changed = updated_html != index_text
+    sync_time_changed = (not stale) and (effective_iso != prev_iso)
+
+    if not (members_changed or avatars_changed or html_changed or sync_time_changed or force):
         print(f'No member changes ({len(members)} members); kept existing snapshot.')
         return {'changed': False, 'count': len(members), 'stale': stale}
 
-    effective_iso = previous.get('syncedAt', sync_iso) if stale and previous else sync_iso
-    effective_date = str(effective_iso)[:10] if len(str(effective_iso)) >= 10 else sync_date
     output = {
         'sourceUrl': SOURCE_URL,
         'syncedAt': effective_iso,
         'members': members,
     }
     atomic_write_text(root / 'data/members.json', json.dumps(output, ensure_ascii=False, indent=2) + '\n')
-    atomic_write_text(index_path, update_index_html(index_text, members, effective_date))
+    if html_changed or force:
+        atomic_write_text(index_path, updated_html)
     removed = cleanup_unused_avatars(root, previous_members, members, manual_raw)
     print(f'Saved {len(members)} members ({len(manual_raw)} curated, {len(removed)} removed avatars).')
     return {'changed': True, 'count': len(members), 'stale': stale, 'removed': removed}
@@ -451,7 +452,7 @@ def sync(root=ROOT, *, allow_stale=False, force=False, fetcher=http_get):
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Sync LZUOSS GitHub public members and manual additions.')
     parser.add_argument('--allow-stale', action='store_true', help='Retain previous public snapshot on GitHub API failure.')
-    parser.add_argument('--force', action='store_true', help='Rewrite outputs even if member list did not change.')
+    parser.add_argument('--force', action='store_true', help='Rewrite outputs even when stale and unchanged.')
     args = parser.parse_args(argv)
     sync(allow_stale=args.allow_stale, force=args.force)
 
